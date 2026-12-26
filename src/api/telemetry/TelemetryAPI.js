@@ -82,6 +82,8 @@ const SUBSCRIBE_STRATEGY = {
 export default class TelemetryAPI {
   #isGreedyLAD;
   #subscribeCache;
+  #contextIds = new WeakMap();
+  #nextContextId = 0;
   #hasReturnedFirstData;
 
   get SUBSCRIBE_STRATEGY() {
@@ -370,7 +372,18 @@ export default class TelemetryAPI {
   #getSubscriptionCacheKey(domainObject, options) {
     const keyString = makeKeyString(domainObject.identifier);
 
-    return `${keyString}:${this.#hashOptions(options)}`;
+    // Serialization omits class instances. Independent clocks can switch
+    // domains separately, even when they start with the same time system.
+    const { timeContext, ...rest } = options;
+    let contextId = 0;
+    if (timeContext && timeContext !== this.openmct.time) {
+      if (!this.#contextIds.has(timeContext)) {
+        this.#contextIds.set(timeContext, ++this.#nextContextId);
+      }
+      contextId = this.#contextIds.get(timeContext);
+    }
+
+    return `${keyString}:${contextId}:${this.#hashOptions(rest)}`;
   }
 
   /**
@@ -549,28 +562,28 @@ export default class TelemetryAPI {
     };
 
     const cacheKey = this.#getSubscriptionCacheKey(domainObject, optionsWithSupportedStrategy);
-    let subscriber = this.#subscribeCache[cacheKey];
+    const isNew = !this.#subscribeCache[cacheKey];
+    const subscriber = (this.#subscribeCache[cacheKey] ??= {
+      latestCallbacks: [],
+      batchCallbacks: []
+    });
 
-    if (!subscriber) {
-      subscriber = this.#subscribeCache[cacheKey] = {
-        latestCallbacks: [],
-        batchCallbacks: []
-      };
-      if (provider) {
-        subscriber.unsubscribe = provider.subscribe(
+    // A provider can replay its first readings inside subscribe().
+    const callbacks =
+      requestedStrategy === SUBSCRIBE_STRATEGY.BATCH ? 'batchCallbacks' : 'latestCallbacks';
+    subscriber[callbacks].push(callback);
+
+    if (isNew) {
+      try {
+        subscriber.unsubscribe = provider?.subscribe(
           domainObject,
           invokeCallbackWithRequestedStrategy,
           optionsWithSupportedStrategy
         );
-      } else {
-        subscriber.unsubscribe = function () {};
+      } catch (error) {
+        delete this.#subscribeCache[cacheKey];
+        throw error;
       }
-    }
-
-    if (requestedStrategy === SUBSCRIBE_STRATEGY.BATCH) {
-      subscriber.batchCallbacks.push(callback);
-    } else {
-      subscriber.latestCallbacks.push(callback);
     }
 
     // Guarantees that view receive telemetry in the expected form
@@ -612,17 +625,19 @@ export default class TelemetryAPI {
       });
     }
 
+    let closed = false;
+
     return function unsubscribe() {
-      subscriber.latestCallbacks = subscriber.latestCallbacks.filter(function (cb) {
-        return cb !== callback;
-      });
-      subscriber.batchCallbacks = subscriber.batchCallbacks.filter(function (cb) {
-        return cb !== callback;
-      });
+      if (closed) {
+        return;
+      }
+      closed = true;
+      const index = subscriber[callbacks].indexOf(callback);
+      subscriber[callbacks] = subscriber[callbacks].filter((cb, i) => i !== index);
 
       if (subscriber.latestCallbacks.length === 0 && subscriber.batchCallbacks.length === 0) {
-        subscriber.unsubscribe();
         delete this.#subscribeCache[cacheKey];
+        subscriber.unsubscribe?.();
       }
     }.bind(this);
   }

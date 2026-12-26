@@ -138,6 +138,70 @@ describe('Telemetry API', () => {
       expect(callback).not.toHaveBeenCalledWith('otherValue');
     });
 
+    it('delivers synchronous replay to the first subscriber', () => {
+      telemetryProvider.supportsSubscribe.and.returnValue(true);
+      telemetryProvider.subscribe.and.callFake((object, send) => {
+        send([{ utc: 0 }, { utc: 1 }]);
+
+        return () => {};
+      });
+      telemetryAPI.addProvider(telemetryProvider);
+      const callback = jasmine.createSpy('batch');
+      const stop = telemetryAPI.subscribe(domainObject, callback, { strategy: 'batch' });
+      expect(callback).toHaveBeenCalledOnceWith([{ utc: 0 }, { utc: 1 }]);
+      stop();
+    });
+
+    it('allows retries after a provider throws while opening or closing', () => {
+      telemetryProvider.supportsSubscribe.and.returnValue(true);
+      telemetryAPI.addProvider(telemetryProvider);
+      const callback = jasmine.createSpy('callback');
+      telemetryProvider.subscribe.and.throwError('open failed');
+      expect(() => telemetryAPI.subscribe(domainObject, callback)).toThrowError('open failed');
+      const close = jasmine.createSpy('close').and.throwError('close failed');
+      telemetryProvider.subscribe.and.returnValue(close);
+      const stop = telemetryAPI.subscribe(domainObject, callback);
+      expect(stop).toThrowError('close failed');
+      telemetryProvider.subscribe.and.returnValue(() => {});
+      const retry = telemetryAPI.subscribe(domainObject, callback);
+      stop();
+      const other = telemetryAPI.subscribe(domainObject, jasmine.createSpy('other'));
+      expect(telemetryProvider.subscribe).toHaveBeenCalledTimes(3);
+      retry();
+      other();
+    });
+
+    it('shares subscriptions only within the same time context', () => {
+      telemetryProvider.supportsSubscribe.and.returnValue(true);
+      telemetryProvider.subscribe.and.returnValue(() => {});
+      telemetryAPI.addProvider(telemetryProvider);
+      const local = { timeContext: new Map() };
+      const a = telemetryAPI.subscribe(domainObject, () => {}, local);
+      const b = telemetryAPI.subscribe(domainObject, () => {}, local);
+      const c = telemetryAPI.subscribe(domainObject, () => {}, { timeContext: new Map() });
+      expect(telemetryProvider.subscribe).toHaveBeenCalledTimes(2);
+      a();
+      b();
+      c();
+    });
+
+    it('detaches only the requested registration of the same callback', () => {
+      telemetryProvider.supportsSubscribe.and.returnValue(true);
+      const close = jasmine.createSpy('close');
+      telemetryProvider.subscribe.and.returnValue(close);
+      telemetryAPI.addProvider(telemetryProvider);
+      const callback = jasmine.createSpy('callback');
+      const first = telemetryAPI.subscribe(domainObject, callback);
+      const second = telemetryAPI.subscribe(domainObject, callback);
+      first();
+      first();
+      telemetryProvider.subscribe.calls.first().args[1]({ utc: 5 });
+      expect(callback).toHaveBeenCalledOnceWith({ utc: 5 });
+      expect(close).not.toHaveBeenCalled();
+      second();
+      expect(close).toHaveBeenCalledTimes(1);
+    });
+
     it('subscribes once per object', () => {
       const unsubFunc = jasmine.createSpy('unsubscribe');
       telemetryProvider.subscribe.and.returnValue(unsubFunc);
