@@ -1,19 +1,69 @@
 const CORRELATOR_TYPE = 'telemetry.correlator';
+const LIVE_HISTORY_SIZE = 1024;
+
+function indexReading(index, timestamp, value) {
+  if (!index.has(timestamp)) {
+    index.set(timestamp, []);
+  }
+  index.get(timestamp).push(value);
+}
+
+// Retain recent samples from each stream, including matched ones. More readings
+// with the same timestamp may arrive later, even after a different timestamp.
+function createLiveIndex() {
+  const values = new Map();
+  const timestamps = [];
+
+  function add(timestamp, value) {
+    indexReading(values, timestamp, value);
+    timestamps.push(timestamp);
+    if (timestamps.length > LIVE_HISTORY_SIZE) {
+      const oldest = timestamps.shift();
+      const bucket = values.get(oldest);
+      bucket.shift();
+      if (bucket.length === 0) {
+        values.delete(oldest);
+      }
+    }
+  }
+
+  return { values, add };
+}
 
 export default function CorrelationTelemetryPlugin() {
   // eslint-disable-next-line no-shadow
   return function install(openmct) {
-    function getTelemetryObject(idString) {
-      return openmct.objects.get(idString);
+    async function resolveSource(source, domain) {
+      const key = openmct.objects.makeKeyString(source[0].identifier);
+      const object = await openmct.objects.get(key);
+      const metadata = openmct.telemetry.getMetadata(object);
+      const timeMetadata = metadata.value(domain);
+      const time = openmct.telemetry.getValueFormatter(timeMetadata);
+      const range = openmct.telemetry.getValueFormatter(metadata.valuesForHints(['range'])[0]);
+
+      function parseTime(datum) {
+        // Numeric formatters can otherwise turn a missing timestamp into epoch zero.
+        const rawTime = datum[timeMetadata.source];
+        if (rawTime === null || rawTime === undefined || rawTime === '') {
+          return NaN;
+        }
+
+        return time.parse(datum);
+      }
+
+      return { object, parseTime, range };
     }
 
-    function getTelemetry(object, options) {
-      return openmct.telemetry.request(object, options);
+    async function requestSource(source, options) {
+      const resolved = await resolveSource(source, options.domain);
+      const data = await openmct.telemetry.request(resolved.object, { ...options });
+
+      return { ...resolved, data };
     }
 
     openmct.types.addType(CORRELATOR_TYPE, {
       name: 'Correlation Telemetry',
-      description: `Combines telemetry from multiple sources to produce telemetry correlated by timestamp with a given time tolerance.`,
+      description: `Pairs every X reading with every Y reading at the same timestamp. Repeated timestamps can produce multiple pairs.`,
       cssClass: 'icon-object',
       creatable: true,
       initialize: function (obj) {
@@ -69,158 +119,81 @@ export default function CorrelationTelemetryPlugin() {
       supportsRequest: function (domainObject) {
         return domainObject.type === CORRELATOR_TYPE;
       },
-      request: function (domainObject, options) {
-        let telemResults = {};
-        let telemObject;
+      async request(domainObject, options) {
+        const [x, y] = await Promise.all([
+          requestSource(domainObject.xSource, options),
+          requestSource(domainObject.ySource, options)
+        ]);
+        const xByTime = new Map();
+        for (const datum of x.data) {
+          const timestamp = x.parseTime(datum);
+          if (Number.isFinite(timestamp)) {
+            indexReading(xByTime, timestamp, x.range.parse(datum));
+          }
+        }
 
-        const xSourceIdentifier = openmct.objects.makeKeyString(domainObject.xSource[0].identifier);
-        let xPromise = getTelemetryObject(xSourceIdentifier)
-          .then((object) => {
-            telemObject = object;
-            return getTelemetry(object, options);
-          })
-          .then((data) => {
-            let source = 'x';
-            telemResults[source] = {
-              object: telemObject
-            };
-            let metadata = openmct.telemetry.getMetadata(telemObject);
-            let valueMeta = metadata.valuesForHints(['range'])[0];
-            telemResults[source].correlatorFormat = openmct.telemetry.getValueFormatter(valueMeta);
-            telemResults[source].correlatorFormat = openmct.telemetry.getValueFormatter(valueMeta);
-            telemResults[source].timestampFormat = openmct.telemetry.getValueFormatter(
-              metadata.value(options.domain)
-            );
-            telemResults[source].data = data;
-          });
-
-        const ySourceIdentifier = openmct.objects.makeKeyString(domainObject.ySource[0].identifier);
-        let yPromise = getTelemetryObject(ySourceIdentifier)
-          .then((object) => {
-            telemObject = object;
-            return getTelemetry(object, options);
-          })
-          .then((data) => {
-            let source = 'y';
-            telemResults[source] = {
-              object: telemObject
-            };
-            let metadata = openmct.telemetry.getMetadata(telemObject);
-            let valueMeta = metadata.valuesForHints(['range'])[0];
-            telemResults[source].correlatorFormat = openmct.telemetry.getValueFormatter(valueMeta);
-            telemResults[source].correlatorFormat = openmct.telemetry.getValueFormatter(valueMeta);
-            telemResults[source].timestampFormat = openmct.telemetry.getValueFormatter(
-              metadata.value(options.domain)
-            );
-            telemResults[source].data = data;
-          });
-
-        return Promise.all([xPromise, yPromise]).then(function () {
-          let results = [];
-          let xByTime = telemResults.x.data.reduce(function (m, datum) {
-            m[telemResults.x.timestampFormat.parse(datum)] =
-              telemResults.x.correlatorFormat.parse(datum);
-            return m;
-          }, {});
-          telemResults.y.data.forEach(function (datum) {
-            let timestamp = telemResults.y.timestampFormat.parse(datum);
-            if (xByTime[timestamp] !== undefined) {
-              let resultDatum = {
-                x: xByTime[timestamp],
-                y: telemResults.y.correlatorFormat.parse(datum)
-              };
-              resultDatum[options.domain] = timestamp;
-              results.push(resultDatum);
+        // Preserve Y order, then source order within each matching X bucket.
+        const results = [];
+        for (const datum of y.data) {
+          const timestamp = y.parseTime(datum);
+          const matches = xByTime.get(timestamp);
+          if (matches) {
+            const yValue = y.range.parse(datum);
+            for (const xValue of matches) {
+              results.push({ x: xValue, y: yValue, [options.domain]: timestamp });
             }
-          });
-          return results;
-        });
+          }
+        }
+
+        return results;
       },
       supportsSubscribe: function (domainObject) {
         return domainObject.type === CORRELATOR_TYPE;
       },
-      subscribe: function (domainObject, callback) {
-        let telem = {};
+      subscribe(domainObject, callback) {
+        const domain = openmct.time.getTimeSystem().key;
+        const indexes = { x: createLiveIndex(), y: createLiveIndex() };
+        const unsubscribes = [];
         let done = false;
-        let unsubscribes = [];
 
-        function sendUpdate() {
+        async function subscribeSource(source, axis, otherAxis) {
+          const { object, parseTime, range } = await resolveSource(source, domain);
           if (done) {
             return;
           }
-          if (!telem.y.latest || !telem.x.latest) {
-            return;
+
+          function onBatch(batch) {
+            for (const datum of batch) {
+              const timestamp = parseTime(datum);
+              if (!Number.isFinite(timestamp)) {
+                continue;
+              }
+
+              const value = range.parse(datum);
+              indexes[axis].add(timestamp, value);
+              // Emit once when the second member of each pair arrives.
+              const matches = indexes[otherAxis].values.get(timestamp) || [];
+              for (const match of matches) {
+                if (done) {
+                  return;
+                }
+                callback({ [axis]: value, [otherAxis]: match, [domain]: timestamp });
+              }
+            }
           }
-          if (telem.y.latestTimestamp !== telem.x.latestTimestamp) {
-            return;
-          }
-          let datum = {
-            x: telem.x.correlatorFormat.parse(telem.x.latest),
-            y: telem.y.correlatorFormat.parse(telem.y.latest)
-          };
-          datum[openmct.time.timeSystem().key] = Math.max(
-            telem.x.latestTimestamp,
-            telem.y.latestTimestamp
-          );
-          delete telem.x.latest;
-          delete telem.y.latest;
-          delete telem.x.latestTimestamp;
-          delete telem.y.latestTimestamp;
-          callback(datum);
+
+          const unsubscribe = openmct.telemetry.subscribe(object, onBatch, {
+            strategy: openmct.telemetry.SUBSCRIBE_STRATEGY.BATCH
+          });
+          unsubscribes.push(unsubscribe);
         }
 
-        const xSourceIdentifier = openmct.objects.makeKeyString(domainObject.xSource[0].identifier);
-        getTelemetryObject(xSourceIdentifier).then(function (xObject) {
-          if (done) {
-            return;
-          }
-          telem.x = {
-            object: xObject
-          };
-          let metadata = openmct.telemetry.getMetadata(xObject);
-          let valueMeta = metadata.valuesForHints(['range'])[0];
-          telem.x.correlatorFormat = openmct.telemetry.getValueFormatter(valueMeta);
-          telem.x.timestampFormat = openmct.telemetry.getValueFormatter(
-            metadata.value(openmct.time.timeSystem().key)
-          );
-          unsubscribes.push(
-            openmct.telemetry.subscribe(xObject, function (datum) {
-              telem.x.latest = datum;
-              telem.x.latestTimestamp = telem.x.timestampFormat.parse(datum);
-              requestAnimationFrame(sendUpdate);
-            })
-          );
-        });
-
-        const ySourceIdentifier = openmct.objects.makeKeyString(domainObject.ySource[0].identifier);
-        getTelemetryObject(ySourceIdentifier).then(function (yObject) {
-          if (done) {
-            return;
-          }
-          telem.y = {
-            object: yObject
-          };
-          let metadata = openmct.telemetry.getMetadata(yObject);
-          let valueMeta = metadata.valuesForHints(['range'])[0];
-          telem.y.correlatorFormat = openmct.telemetry.getValueFormatter(valueMeta);
-          telem.y.timestampFormat = openmct.telemetry.getValueFormatter(
-            metadata.value(openmct.time.timeSystem().key)
-          );
-          unsubscribes.push(
-            openmct.telemetry.subscribe(yObject, function (datum) {
-              telem.y.latest = datum;
-              telem.y.latestTimestamp = telem.y.timestampFormat.parse(datum);
-              requestAnimationFrame(sendUpdate);
-            })
-          );
-        });
+        subscribeSource(domainObject.xSource, 'x', 'y');
+        subscribeSource(domainObject.ySource, 'y', 'x');
 
         return function unsubscribe() {
           done = true;
-          unsubscribes.forEach(function (u) {
-            u();
-          });
-          unsubscribes = undefined;
+          unsubscribes.forEach((stop) => stop());
         };
       }
     });
