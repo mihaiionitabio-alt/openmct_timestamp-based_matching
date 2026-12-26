@@ -1,5 +1,35 @@
 # Open MCT [![license](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](http://www.apache.org/licenses/LICENSE-2.0) [![codecov](https://codecov.io/gh/nasa/openmct/branch/master/graph/badge.svg?token=7DQIipp3ej)](https://codecov.io/gh/nasa/openmct) [![This project is using Percy.io for visual regression testing.](https://percy.io/static/images/percy-badge.svg)](https://percy.io/b2e34b17/openmct) [![npm version](https://img.shields.io/npm/v/openmct.svg)](https://www.npmjs.com/package/openmct) ![CodeQL](https://github.com/nasa/openmct/workflows/CodeQL/badge.svg)
 
+## Timestamp matching fixes in this fork
+
+This independent fork changes the **Correlation Telemetry** plugin. The [proposed changes compared with NASA Open MCT](https://github.com/nasa/openmct/compare/master...mihaiionitabio-alt:correlationduplicates) have not been submitted to NASA.
+
+For two X readings `1, 2` and two Y readings `3, 4` at the same timestamp, the original plugin returned two historical pairs and just one live pair when all readings arrived within a frame. The revised provider returns **all four pairs** in both cases — `(1,3)`, `(2,3)`, `(1,4)` and `(2,4)`.
+
+### Correlation Telemetry plugin
+
+- **Historical readings disappeared.** [The timestamp index](src/plugins/correlationTelemetryPlugin/plugin.js#L11-L51) now stores every X reading at each time and matches each Y reading against the whole group.
+- **Live bursts lost samples.** [The batch handler](src/plugins/correlationTelemetryPlugin/plugin.js#L247-L289) processes every observation as it arrives. [Recent readings](src/plugins/correlationTelemetryPlugin/plugin.js#L53-L74) remain available for late or out-of-order matches.
+- **One source could use the other source’s fields.** [Each request](src/plugins/correlationTelemetryPlugin/plugin.js#L79-L126) now resolves its own metadata and formatters. Intermediate source rows stay out of the joined results.
+- **Missing data could look like zero.** [Input checks](src/plugins/correlationTelemetryPlugin/plugin.js#L85-L115) skip blank measurements and invalid timestamps, preserve genuine zeros and flag integer times that would lose precision.
+- **Live and historical views could disagree about time.** [Clock selection](src/plugins/correlationTelemetryPlugin/plugin.js#L227-L245) uses the requested domain or local clock and clears old readings when clocks change. [Output metadata](src/plugins/correlationTelemetryPlugin/plugin.js#L158-L168) identifies the actual timestamp field.
+- **A failed source could leave its partner running.** [Startup](src/plugins/correlationTelemetryPlugin/plugin.js#L291-L317) checks both sources, and [cleanup](src/plugins/correlationTelemetryPlugin/plugin.js#L206-L225) stops the remaining stream and reports failures.
+- **A coarse timestamp could generate an unexpectedly large result.** [The history size check](src/plugins/correlationTelemetryPlugin/plugin.js#L20-L35) rejects requests above the expansion limit before allocating the output.
+
+### Shared Telemetry API
+
+- **The first reading could disappear during startup.** [Subscription setup](src/api/telemetry/TelemetryAPI.js#L562-L588) registers the listener before a provider can replay data immediately.
+- **Independent clocks could share the wrong subscription.** [Cache keys](src/api/telemetry/TelemetryAPI.js#L372-L388) distinguish time contexts, even when they start on the same clock.
+- **Retries could reuse a broken stream or lose a new one.** [Failed starts](src/api/telemetry/TelemetryAPI.js#L576-L588) release their cache entry. [Cancellation](src/api/telemetry/TelemetryAPI.js#L628-L646) removes each registration once and releases the entry before closing the provider.
+
+### Limits and verification
+
+An equal timestamp does not prove that readings describe the same physical event. Matching produces every combination. Live mode retains 1,024 valid readings per source. History rejects more than 1,000,000 extra pairs beyond one per matched Y reading. Views can still merge identical rows. See [matching rules and limits](src/plugins/correlationTelemetryPlugin/README.md).
+
+At [c898ded](https://github.com/mihaiionitabio-alt/openmct_timestamp-based_matching/commit/c898ded42e1a82d85083801cd6f759588dab237e), the Chrome unit suite passed 1,000 tests with 67 skipped. The [correlation browser scenario](e2e/tests/functional/plugins/correlationTelemetry/correlationTelemetry.e2e.spec.js) passed. See the [plugin tests](src/plugins/correlationTelemetryPlugin/pluginSpec.js) and [Telemetry API tests](src/api/telemetry/TelemetryAPISpec.js).
+
+## About Open MCT
+
 Open MCT (Open Mission Control Technologies) is a next-generation mission control framework for visualization of data on desktop and mobile devices. It is developed at NASA's Ames Research Center, and is being used by NASA for data analysis of spacecraft missions, as well as planning and operation of experimental rover systems. As a generalizable and open source framework, Open MCT could be used as the basis for building applications for planning, operation, and analysis of any systems producing telemetry data.
 
 > [!NOTE]
@@ -17,7 +47,8 @@ Building and running Open MCT in your local dev environment is very easy. Be sur
 1. Clone the source code:
 
 ```sh
-git clone https://github.com/nasa/openmct.git
+git clone https://github.com/mihaiionitabio-alt/openmct_timestamp-based_matching.git
+cd openmct_timestamp-based_matching
 ```
 
 2. (Optional) Install the correct node version using [nvm](https://github.com/nvm-sh/nvm):
